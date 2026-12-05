@@ -1,15 +1,27 @@
+import base64
+import hashlib
 import html
 import json
 import os
 import re
+import subprocess
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+
+from cryptography.fernet import Fernet, InvalidToken
 
 TOKEN = os.environ["BOT_TOKEN"]
 RUN_SECONDS = int(os.getenv("RUN_SECONDS", "280"))
+TZ_HOURS = float(os.getenv("TZ_OFFSET_HOURS", "3"))  # 3 = UTC+3
 API = f"https://api.telegram.org/bot{TOKEN}"
+
+HISTORY_FILE = "history.enc"
+MAX_PER_CHAT = 500
+FERNET = Fernet(base64.urlsafe_b64encode(hashlib.sha256(TOKEN.encode()).digest()))
+HISTORY = {}
 
 NUM = r"\d[\d.,]*"
 LINE_RE = re.compile(rf"^\s*(?:[+-]\s*)?{NUM}(?:\s*[+-]\s*{NUM})*\s*$")
@@ -42,6 +54,52 @@ def api(method, **params):
         return {"ok": False}
 
 
+def send(chat_id, text, reply_to=None):
+    params = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if reply_to:
+        params["reply_parameters"] = {
+            "message_id": reply_to,
+            "allow_sending_without_reply": True,
+        }
+    return api("sendMessage", **params)
+
+
+# ---------- History storage (encrypted file committed to the repo) ----------
+def load_history():
+    try:
+        with open(HISTORY_FILE, "rb") as f:
+            return json.loads(FERNET.decrypt(f.read()))
+    except FileNotFoundError:
+        return {}
+    except (InvalidToken, ValueError):
+        print("History file unreadable, starting fresh.")
+        return {}
+
+
+def git_push():
+    if not os.getenv("GITHUB_ACTIONS"):
+        return
+    steps = [
+        ["git", "config", "user.name", "calculator-bot"],
+        ["git", "config", "user.email", "calculator-bot@users.noreply.github.com"],
+        ["git", "add", HISTORY_FILE],
+        ["git", "commit", "-m", "update history", "-q"],
+        ["git", "pull", "--rebase", "-q"],
+        ["git", "push", "-q"],
+    ]
+    for cmd in steps:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0 and cmd[1] not in ("commit",):
+            print("git step failed:", cmd[1], r.stderr.strip()[:200])
+            return
+
+
+def save_history():
+    with open(HISTORY_FILE, "wb") as f:
+        f.write(FERNET.encrypt(json.dumps(HISTORY).encode()))
+    git_push()
+
+
 # ---------- Calculator ----------
 def to_decimal(s):
     s = s.rstrip(".,")
@@ -66,17 +124,17 @@ def fmt(d):
 
 
 def calculate(text):
-    """Return reply HTML, or None if the message is not a +/- calculation."""
+    """Return (reply_html, (expression, result)) or (None, None)."""
     text = text.translate(DASHES)
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     if not lines:
-        return None
+        return None, None
     if any(DATE_RE.match(l) for l in lines):
-        return None
+        return None, None
     if not all(LINE_RE.match(l) for l in lines):
-        return None
+        return None, None
     if "+" not in text and "-" not in text:
-        return None
+        return None, None
 
     rows, grand, term_count = [], Decimal(0), 0
     try:
@@ -86,23 +144,63 @@ def calculate(text):
             for i, (sign, num) in enumerate(terms):
                 value = to_decimal(num)
                 total += -value if sign == "-" else value
-                if i == 0:
-                    shown.append(f"{sign}{num}")
-                else:
-                    shown.append(f"{sign} {num}")
+                shown.append(f"{sign}{num}" if i == 0 else f"{sign} {num}")
             term_count += len(terms)
             grand += total
             rows.append((" ".join(shown), total))
     except InvalidOperation:
-        return None
+        return None, None
 
     if term_count < 2:
-        return None
+        return None, None
 
     out = [f"{html.escape(expr)} = <b>{fmt(total)}</b>" for expr, total in rows]
     if len(rows) > 1:
         out.append(f"━━━━━━━━━━\n<b>Total: {fmt(grand)}</b>")
-    return "\n".join(out)
+    summary = (" ; ".join(e for e, _ in rows), fmt(grand))
+    return "\n".join(out), summary
+
+
+# ---------- Commands ----------
+def local_time(ts):
+    dt = datetime.fromtimestamp(ts, timezone.utc) + timedelta(hours=TZ_HOURS)
+    return dt.strftime("%d %b %H:%M")
+
+
+def send_history(chat_id, count):
+    items = HISTORY.get(str(chat_id), [])
+    if not items:
+        send(chat_id, "📜 No history yet.")
+        return
+    shown = items[-count:]
+    header = f"📜 <b>History</b> (last {len(shown)} of {len(items)})\n"
+    lines = [
+        f"{local_time(it['t'])} · {html.escape(it['e'])} = <b>{html.escape(it['r'])}</b>"
+        for it in shown
+    ]
+    chunk = header
+    for line in lines:
+        if len(chunk) + len(line) + 2 > 3900:
+            send(chat_id, chunk)
+            chunk = ""
+        chunk += "\n" + line
+    if chunk.strip():
+        send(chat_id, chunk)
+
+
+def handle_command(msg, text):
+    chat_id = msg["chat"]["id"]
+    parts = text.strip().split()
+    cmd = parts[0].split("@")[0].lower()
+    if cmd == "/history":
+        count = 20
+        if len(parts) > 1 and parts[1].isdigit():
+            count = max(1, min(100, int(parts[1])))
+        send_history(chat_id, count)
+    elif cmd == "/clearhistory":
+        HISTORY.pop(str(chat_id), None)
+        save_history()
+        send(chat_id, "🗑 History cleared.")
 
 
 # ---------- Update handling ----------
@@ -115,22 +213,24 @@ def handle(update):
     text = msg.get("text") or msg.get("caption")
     if not text:
         return
-    reply = calculate(text)
+    if text.startswith("/"):
+        handle_command(msg, text)
+        return
+    reply, summary = calculate(text)
     if not reply:
         return
-    api(
-        "sendMessage",
-        chat_id=msg["chat"]["id"],
-        text=reply,
-        parse_mode="HTML",
-        reply_parameters={
-            "message_id": msg["message_id"],
-            "allow_sending_without_reply": True,
-        },
+    send(msg["chat"]["id"], reply, reply_to=msg["message_id"])
+    key = str(msg["chat"]["id"])
+    HISTORY.setdefault(key, []).append(
+        {"t": msg["date"], "e": summary[0][:200], "r": summary[1]}
     )
+    HISTORY[key] = HISTORY[key][-MAX_PER_CHAT:]
+    save_history()
 
 
 def main():
+    global HISTORY
+    HISTORY = load_history()
     api("deleteWebhook", drop_pending_updates=False)
     end = time.time() + RUN_SECONDS
     offset = None
@@ -151,7 +251,7 @@ def main():
                 handle(u)
             except Exception as e:
                 print("handle error:", type(e).__name__)
-    if offset:  # confirm processed updates so they are not re-read next run
+    if offset:
         api("getUpdates", offset=offset, timeout=0, limit=1)
 
 
