@@ -7,7 +7,7 @@ on:
 
 permissions:
   actions: write
-  contents: read
+  contents: write
 
 concurrency:
   group: calculator-bot
@@ -24,11 +24,15 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install dependencies
+        run: pip install cryptography
+
       - name: Run bot
         run: python bot.py
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           RUN_SECONDS: "21000"
+          TZ_OFFSET_HOURS: "3"
 
       - name: Start next run
         if: success()
